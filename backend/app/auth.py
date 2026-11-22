@@ -1,30 +1,62 @@
-"""Server-side verified Cognito access tokens and explicit demo-only identities."""
-import jwt
-from fastapi import Header, HTTPException
-from app.config import APP_ENV, REGION, USER_POOL_ID, CLIENT_ID
+import json
 import os
 
-def current_user(authorization: str | None = Header(default=None)):
-    if not authorization or not authorization.lower().startswith("bearer "):
-        raise HTTPException(401, "Bearer access token required")
-    token = authorization.split(" ", 1)[1]
-    if APP_ENV == "local" and os.getenv("ALLOW_DEV_AUTH", "false").lower() == "true":
-        if token in ("dev-claimant", "dev-assessor"):
-            role = token.removeprefix("dev-")
-            return {"sub": role + "-demo", "role": role}
-    if not USER_POOL_ID or not CLIENT_ID:
-        raise HTTPException(503, "Cognito not configured")
-    issuer = "https://cognito-idp." + REGION + ".amazonaws.com/" + USER_POOL_ID
-    try:
-        key = jwt.PyJWKClient(issuer + "/.well-known/jwks.json").get_signing_key_from_jwt(token)
-        claims = jwt.decode(token, key.key, algorithms=["RS256"], issuer=issuer, options={"verify_aud": False}, leeway=30)
-    except (jwt.PyJWTError, jwt.PyJWKClientError, ValueError):
-        raise HTTPException(401, "Invalid or expired access token")
-    if claims.get("token_use") != "access" or claims.get("client_id") != CLIENT_ID:
-        raise HTTPException(401, "Wrong token type or application")
+from fastapi import Header, HTTPException, Request
+
+from app.config import APP_ENV, REGION, USER_POOL_ID, CLIENT_ID
+
+
+def current_user(
+    request: Request,
+    authorization: str | None = Header(default=None),
+):
+    # Keep local synthetic-data demo authentication.
+    if APP_ENV == "local" and os.getenv("ALLOW_DEV_AUTH") == "true":
+        if authorization and authorization.startswith("Bearer dev-"):
+            token = authorization.removeprefix("Bearer ")
+            if token in ("dev-claimant", "dev-assessor"):
+                role = token.removeprefix("dev-")
+                return {"sub": role + "-demo", "role": role}
+
+    # Only accept verified claims from our API Gateway integration.
+    event = request.scope.get("aws.event") or {}
+    context = event.get("requestContext") or {}
+    authorizer = context.get("authorizer") or {}
+    claims = (authorizer.get("jwt") or {}).get("claims") or {}
+
+    issuer = (
+        f"https://cognito-idp.{REGION}.amazonaws.com/{USER_POOL_ID}"
+    )
+
+    if (
+        context.get("apiId") != "ja2kudsz8h"
+        or claims.get("iss") != issuer
+        or claims.get("token_use") != "access"
+        or claims.get("client_id") != CLIENT_ID
+        or not claims.get("sub")
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Verified Cognito access token required",
+        )
+
     groups = claims.get("cognito:groups", [])
+
+    if isinstance(groups, str):
+        try:
+            groups = json.loads(groups)
+        except json.JSONDecodeError:
+            groups = groups.strip("[]").split(",")
+
+    if not isinstance(groups, list):
+        groups = []
+
+    groups = [str(g).strip().strip("'\"") for g in groups]
+
     role = "assessor" if "assessor" in groups else "claimant"
+
     return {"sub": claims["sub"], "role": role}
+
 
 def assessor(user):
     if user["role"] != "assessor":
